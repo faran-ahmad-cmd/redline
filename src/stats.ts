@@ -1,0 +1,138 @@
+// src/stats.ts
+// Pure math: a drive's GPS points go in, its stats come out.
+// No database, no phone features, just numbers.
+
+import type { GpsPoint } from './recorder';
+
+const MPS_TO_MPH = 2.23694;
+const METERS_PER_MILE = 1609.344;
+
+// ---------- Tuning knobs ----------
+const MAX_ACCURACY_M = 30;     // drop readings the phone says could be more than 30 m off
+const MAX_PLAUSIBLE_MPS = 90;  // ~200 mph: a faster "jump" between two points is a glitch
+const MAX_ACCEL_MPS2 = 12;     // ~1.2 g: no street car speeds up or brakes harder than this
+const MOVING_MPS = 1;          // under ~2 mph counts as stopped (red lights, traffic)
+const MAX_GAP_MS = 10_000;     // a gap over 10 s = lost signal, so don't count it as driving
+const MAX_REJECT_STREAK = 3;   // 3 rejections in a row = the *previous* point was the bad one
+
+export type SessionStats = {
+  pointsTotal: number;
+  pointsKept: number;
+  distanceMi: number;
+  durationSec: number;
+  movingSec: number;
+  avgMph: number | null;
+  topMph: number | null;
+};
+
+// ---------- 1. Distance between two GPS points ----------
+// Haversine formula: straight-line distance across the curved Earth, in meters.
+export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6_371_000; // Earth's radius in meters
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+// ---------- 2. The speed at one point ----------
+// Use the phone's own speed when it has one; otherwise work it out
+// from distance ÷ time since the previous point.
+function pointSpeed(p: GpsPoint, prev: GpsPoint | undefined): number {
+  if (p.speed_mps != null && p.speed_mps >= 0) return p.speed_mps;
+  if (!prev) return 0;
+  const seconds = (p.recorded_at - prev.recorded_at) / 1000;
+  return seconds > 0 ? haversineMeters(prev.lat, prev.lng, p.lat, p.lng) / seconds : 0;
+}
+
+// ---------- 3. Cleaning ----------
+// Walk through the points in order and keep only the believable ones.
+// Returns the kept points plus the speed at each one (same order).
+export function cleanPoints(points: GpsPoint[]): { kept: GpsPoint[]; speeds: number[] } {
+  const kept: GpsPoint[] = [];
+  const speeds: number[] = [];
+  let rejectStreak = 0;
+
+  for (const p of points) {
+    // Check 1: the phone itself says this reading is too fuzzy.
+    if (p.accuracy_m != null && p.accuracy_m > MAX_ACCURACY_M) continue;
+
+    const prev = kept[kept.length - 1];
+    const speed = pointSpeed(p, prev);
+
+    if (prev) {
+      const seconds = (p.recorded_at - prev.recorded_at) / 1000;
+      if (seconds <= 0) continue; // duplicate or out-of-order timestamp
+
+      // Check 2 (position): how fast would you have to go to get here?
+      const impliedMps = haversineMeters(prev.lat, prev.lng, p.lat, p.lng) / seconds;
+
+      // Check 3 (speed): how hard would you have to accelerate or brake?
+      const accel = Math.abs(speed - speeds[speeds.length - 1]) / seconds;
+
+      if (impliedMps > MAX_PLAUSIBLE_MPS || accel > MAX_ACCEL_MPS2) {
+        rejectStreak++;
+        if (rejectStreak < MAX_REJECT_STREAK) continue;
+        // Several good-looking points in a row all "fail" against prev,
+        // so prev was the glitch (e.g. a bad very first reading). Drop it instead.
+        kept.pop();
+        speeds.pop();
+      }
+    }
+
+    rejectStreak = 0;
+    kept.push(p);
+    speeds.push(speed);
+  }
+  return { kept, speeds };
+}
+
+// ---------- 4. Put it all together ----------
+export function computeStats(points: GpsPoint[]): SessionStats {
+  const { kept: clean, speeds } = cleanPoints(points);
+
+  let distanceM = 0;
+  let movingMs = 0;
+  for (let i = 1; i < clean.length; i++) {
+    const a = clean[i - 1];
+    const b = clean[i];
+    const gapMs = b.recorded_at - a.recorded_at;
+    if (gapMs > MAX_GAP_MS) continue; // lost signal: skip this stretch entirely
+
+    distanceM += haversineMeters(a.lat, a.lng, b.lat, b.lng);
+    const stretchMps = (speeds[i - 1] + speeds[i]) / 2;
+    if (stretchMps > MOVING_MPS) movingMs += gapMs;
+  }
+
+  const durationSec =
+    clean.length >= 2 ? (clean[clean.length - 1].recorded_at - clean[0].recorded_at) / 1000 : 0;
+  const movingSec = movingMs / 1000;
+
+  // Top speed: simply the highest speed that survived cleaning.
+  let top: number | null = null;
+  for (const s of speeds) if (top === null || s > top) top = s;
+
+  return {
+    pointsTotal: points.length,
+    pointsKept: clean.length,
+    distanceMi: distanceM / METERS_PER_MILE,
+    durationSec,
+    movingSec,
+    avgMph: movingSec > 0 ? (distanceM / movingSec) * MPS_TO_MPH : null,
+    topMph: top === null ? null : top * MPS_TO_MPH,
+  };
+}
+
+// ---------- 5. Display helpers ----------
+// 848 seconds -> "14:08", 3723 seconds -> "1:02:03"
+export function formatDuration(totalSec: number): string {
+  const s = Math.round(totalSec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+}

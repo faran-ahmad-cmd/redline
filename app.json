@@ -8,7 +8,8 @@
     "scheme": "redline",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon"
+      "icon": "./assets/expo.icon",
+      "bundleIdentifier": "com.faranahmad.redline"
     },
     "android": {
       "adaptiveIcon": {
@@ -31,6 +32,15 @@
           "backgroundColor": "#208AEF",
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 76
+        }
+      ],
+      "expo-sqlite",
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Redline uses your location to record your drives, even when the screen is locked.",
+          "locationWhenInUsePermission": "Redline uses your location to record your drives.",
+          "isIosBackgroundLocationEnabled": true
         }
       ]
     ],
