@@ -4,6 +4,7 @@
 import { useFocusEffect } from 'expo-router';
 import { useCallback, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { RouteMap } from '../components/route-map';
 import { getSessionPoints, listSessions, type GpsPoint } from '../recorder';
 import { computeStats, formatDuration, type SessionStats } from '../stats';
 
@@ -94,6 +95,9 @@ export default function SessionsScreen() {
 
             {open && (
               <View style={styles.details}>
+                {/* The route on a map */}
+                <RouteMap points={row.points} />
+
                 {/* Stat tiles, 3 per row */}
                 <View style={styles.grid}>
                   <Tile label="Distance" value={stats.distanceMi.toFixed(2)} unit="mi" />

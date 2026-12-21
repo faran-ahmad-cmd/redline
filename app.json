@@ -42,7 +42,8 @@
           "locationWhenInUsePermission": "Redline uses your location to record your drives.",
           "isIosBackgroundLocationEnabled": true
         }
-      ]
+      ],
+      "expo-maps"
     ],
     "experiments": {
       "typedRoutes": true,
