@@ -12,7 +12,12 @@ const MAX_ACCURACY_M = 30;     // drop readings the phone says could be more tha
 const MAX_PLAUSIBLE_MPS = 90;  // ~200 mph: a faster "jump" between two points is a glitch
 const MAX_ACCEL_MPS2 = 12;     // ~1.2 g: no street car speeds up or brakes harder than this
 const MOVING_MPS = 1;          // under ~2 mph counts as stopped (red lights, traffic)
-const MAX_GAP_MS = 10_000;     // a gap over 10 s = lost signal, so don't count it as driving
+const MAX_GAP_MS = 10_000;     // over 10 s between points = a "data gap" (no readings came in)
+
+// Gaps up to 2 minutes are "short": we know where you were before and after,
+// so we bridge them with the straight-line distance. Longer gaps are left out.
+// recorder.ts uses the same number to decide when to ask Resume / Finish.
+export const SHORT_GAP_MS = 2 * 60 * 1000;
 const MAX_REJECT_STREAK = 3;   // 3 rejections in a row = the *previous* point was the bad one
 
 export type SessionStats = {
@@ -21,6 +26,7 @@ export type SessionStats = {
   distanceMi: number;
   durationSec: number;
   movingSec: number;
+  gapSec: number; // total time with no readings (gaps over 10 s), bridged or not
   avgMph: number | null;
   topMph: number | null;
 };
@@ -96,15 +102,26 @@ export function computeStats(points: GpsPoint[]): SessionStats {
 
   let distanceM = 0;
   let movingMs = 0;
+  let gapMs = 0;
   for (let i = 1; i < clean.length; i++) {
     const a = clean[i - 1];
     const b = clean[i];
-    const gapMs = b.recorded_at - a.recorded_at;
-    if (gapMs > MAX_GAP_MS) continue; // lost signal: skip this stretch entirely
+    const stepMs = b.recorded_at - a.recorded_at;
 
+    if (stepMs > MAX_GAP_MS) {
+      gapMs += stepMs; // no readings for a while: record it as a data gap
+      if (stepMs > SHORT_GAP_MS) continue; // long gap: too unsure what happened, leave it out
+      // Short gap: bridge it. Straight line slightly undercounts curves, but beats counting zero.
+      distanceM += haversineMeters(a.lat, a.lng, b.lat, b.lng);
+      // Count it as moving only if you were moving on BOTH sides of the gap.
+      if (speeds[i - 1] > MOVING_MPS && speeds[i] > MOVING_MPS) movingMs += stepMs;
+      continue;
+    }
+
+    // Normal step (about 1 s apart)
     distanceM += haversineMeters(a.lat, a.lng, b.lat, b.lng);
     const stretchMps = (speeds[i - 1] + speeds[i]) / 2;
-    if (stretchMps > MOVING_MPS) movingMs += gapMs;
+    if (stretchMps > MOVING_MPS) movingMs += stepMs;
   }
 
   const durationSec =
@@ -121,6 +138,7 @@ export function computeStats(points: GpsPoint[]): SessionStats {
     distanceMi: distanceM / METERS_PER_MILE,
     durationSec,
     movingSec,
+    gapSec: gapMs / 1000,
     avgMph: movingSec > 0 ? (distanceM / movingSec) * MPS_TO_MPH : null,
     topMph: top === null ? null : top * MPS_TO_MPH,
   };

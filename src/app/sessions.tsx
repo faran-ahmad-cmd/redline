@@ -3,9 +3,16 @@
 
 import { useFocusEffect } from 'expo-router';
 import { useCallback, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { RouteMap } from '../components/route-map';
-import { getSessionPoints, listSessions, type GpsPoint } from '../recorder';
+import {
+    deleteSession,
+    getActiveSessionId,
+    getSessionPoints,
+    listSessions,
+    renameSession,
+    type GpsPoint,
+} from '../recorder';
 import { computeStats, formatDuration, type SessionStats } from '../stats';
 
 const MPS_TO_MPH = 2.23694;
@@ -27,6 +34,7 @@ const C = {
 
 type SessionRow = {
   id: string;
+  name: string | null;
   startedAt: number;
   stats: SessionStats;
   points: GpsPoint[];
@@ -35,17 +43,50 @@ type SessionRow = {
 export default function SessionsScreen() {
   const [rows, setRows] = useState<SessionRow[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(null); // the drive being recorded, if any
+
+  // Read every drive from the database and compute its stats.
+  const reload = useCallback(() => {
+    const loaded = listSessions().map((s) => {
+      const points = getSessionPoints(s.session_id);
+      return { id: s.session_id, name: s.name, startedAt: s.started_at, stats: computeStats(points), points };
+    });
+    setRows(loaded);
+    setActiveId(getActiveSessionId());
+  }, []);
 
   // Reload every time this tab comes into view, so new drives show up.
-  useFocusEffect(
-    useCallback(() => {
-      const loaded = listSessions().map((s) => {
-        const points = getSessionPoints(s.session_id);
-        return { id: s.session_id, startedAt: s.started_at, stats: computeStats(points), points };
-      });
-      setRows(loaded);
-    }, [])
-  );
+  useFocusEffect(reload);
+
+  // iOS-only text box popup. An empty name goes back to showing the date.
+  function handleRename(row: SessionRow) {
+    Alert.prompt(
+      'Rename drive',
+      'Leave it empty to show the date instead.',
+      (text) => {
+        renameSession(row.id, text ?? '');
+        reload();
+      },
+      'plain-text',
+      row.name ?? ''
+    );
+  }
+
+  // Confirm first: deleting can't be undone.
+  function handleDelete(row: SessionRow) {
+    Alert.alert('Delete this drive?', 'Its points and stats will be gone for good.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          deleteSession(row.id);
+          setOpenId(null);
+          reload();
+        },
+      },
+    ]);
+  }
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -62,8 +103,13 @@ export default function SessionsScreen() {
 
       {rows.map((row) => {
         const open = row.id === openId;
+        const isActive = row.id === activeId;
         const { stats } = row;
         const date = new Date(row.startedAt);
+        const dateLabel =
+          date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) +
+          ' · ' +
+          date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
         return (
           <View key={row.id} style={[styles.card, open && styles.cardOpen]}>
             {/* Summary line: tap to open / close */}
@@ -76,12 +122,13 @@ export default function SessionsScreen() {
                 <Text style={styles.badgeText}>{date.getDate()}</Text>
               </View>
               <View style={styles.headerText}>
-                <Text style={styles.date}>
-                  {date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}
-                  {' · '}
-                  {date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                {/* Named drives show the name on top and the date underneath */}
+                <Text style={styles.date} numberOfLines={1}>
+                  {row.name ?? dateLabel}
                 </Text>
-                <Text style={styles.summary}>
+                <Text style={styles.summary} numberOfLines={1}>
+                  {isActive ? '● Recording now · ' : ''}
+                  {row.name ? `${dateLabel} · ` : ''}
                   {stats.distanceMi.toFixed(1)} mi · {formatDuration(stats.durationSec)}
                 </Text>
               </View>
@@ -98,6 +145,22 @@ export default function SessionsScreen() {
                 {/* The route on a map */}
                 <RouteMap points={row.points} />
 
+                {/* Rename / Delete (you can't delete the drive that's still recording) */}
+                <View style={styles.actions}>
+                  <Pressable onPress={() => handleRename(row)} style={styles.actionButton} accessibilityRole="button">
+                    <Text style={styles.actionText}>Rename</Text>
+                  </Pressable>
+                  {!isActive && (
+                    <Pressable
+                      onPress={() => handleDelete(row)}
+                      style={[styles.actionButton, styles.deleteButton]}
+                      accessibilityRole="button"
+                    >
+                      <Text style={[styles.actionText, { color: C.red }]}>Delete</Text>
+                    </Pressable>
+                  )}
+                </View>
+
                 {/* Stat tiles, 3 per row */}
                 <View style={styles.grid}>
                   <Tile label="Distance" value={stats.distanceMi.toFixed(2)} unit="mi" />
@@ -111,6 +174,7 @@ export default function SessionsScreen() {
                     highlight
                   />
                   <Tile label="Points kept" value={`${stats.pointsKept}/${stats.pointsTotal}`} />
+                  <Tile label="Data gaps" value={stats.gapSec > 0 ? formatDuration(stats.gapSec) : 'None'} />
                 </View>
 
                 {/* Raw points table */}
@@ -193,6 +257,19 @@ const styles = StyleSheet.create({
   unit: { color: C.muted, fontSize: 10, fontWeight: '700', letterSpacing: 1.2 },
 
   details: { marginTop: 14, gap: 10 },
+  actions: { flexDirection: 'row', gap: 8 },
+  actionButton: {
+    flex: 1,
+    height: 44,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: C.border,
+    backgroundColor: C.bg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deleteButton: { borderColor: C.borderOpen, backgroundColor: C.redTint },
+  actionText: { color: C.text, fontSize: 14, fontWeight: '700' },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   tile: {
     flexBasis: '30%',
