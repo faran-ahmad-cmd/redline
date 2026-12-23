@@ -8,7 +8,7 @@
     "scheme": "redline",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon",
+      "icon": "./assets/images/icon.png",
       "bundleIdentifier": "com.faranahmad.redline"
     },
     "android": {
@@ -29,9 +29,9 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
+          "backgroundColor": "#050506",
           "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "imageWidth": 200
         }
       ],
       "expo-sqlite",
@@ -42,8 +42,7 @@
           "locationWhenInUsePermission": "Redline uses your location to record your drives.",
           "isIosBackgroundLocationEnabled": true
         }
-      ],
-      "expo-maps"
+      ]
     ],
     "experiments": {
       "typedRoutes": true,
