@@ -45,13 +45,25 @@ export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: 
 }
 
 // ---------- 2. The speed at one point ----------
+// Does this point carry the phone's own speed reading? (iOS sends -1 or nothing when it has none.)
+function hasMeasuredSpeed(p: GpsPoint): boolean {
+  return p.speed_mps != null && p.speed_mps >= 0;
+}
+
 // Use the phone's own speed when it has one; otherwise work it out
 // from distance ÷ time since the previous point.
 function pointSpeed(p: GpsPoint, prev: GpsPoint | undefined): number {
-  if (p.speed_mps != null && p.speed_mps >= 0) return p.speed_mps;
+  if (hasMeasuredSpeed(p)) return p.speed_mps as number;
   if (!prev) return 0;
   const seconds = (p.recorded_at - prev.recorded_at) / 1000;
-  return seconds > 0 ? haversineMeters(prev.lat, prev.lng, p.lat, p.lng) / seconds : 0;
+  if (seconds <= 0) return 0;
+  const meters = haversineMeters(prev.lat, prev.lng, p.lat, p.lng);
+  // If the "move" is smaller than how far off the two readings could be,
+  // it's GPS wobble, not movement. (Standing still indoors with ±12 m
+  // readings that land 7 m apart half a second later = fake 20 mph.)
+  const wobbleM = (prev.accuracy_m ?? 0) + (p.accuracy_m ?? 0);
+  if (meters <= wobbleM) return 0;
+  return meters / seconds;
 }
 
 // ---------- 3. Cleaning ----------
@@ -118,19 +130,28 @@ export function computeStats(points: GpsPoint[]): SessionStats {
       continue;
     }
 
-    // Normal step (about 1 s apart)
-    distanceM += haversineMeters(a.lat, a.lng, b.lat, b.lng);
+    // Normal step (about 1 s apart). Only count it when you're actually moving:
+    // while you're stopped, GPS wobble would slowly add fake distance.
     const stretchMps = (speeds[i - 1] + speeds[i]) / 2;
-    if (stretchMps > MOVING_MPS) movingMs += stepMs;
+    if (stretchMps > MOVING_MPS) {
+      distanceM += haversineMeters(a.lat, a.lng, b.lat, b.lng);
+      movingMs += stepMs;
+    }
   }
 
   const durationSec =
     clean.length >= 2 ? (clean[clean.length - 1].recorded_at - clean[0].recorded_at) / 1000 : 0;
   const movingSec = movingMs / 1000;
 
-  // Top speed: simply the highest speed that survived cleaning.
+  // Top speed: the highest speed that survived cleaning, using only the phone's
+  // own speed readings (much more precise than distance ÷ time).
+  // Worked-out speeds count only if the phone never gave us any reading at all.
+  const anyMeasured = clean.some(hasMeasuredSpeed);
   let top: number | null = null;
-  for (const s of speeds) if (top === null || s > top) top = s;
+  for (let i = 0; i < speeds.length; i++) {
+    if (anyMeasured && !hasMeasuredSpeed(clean[i])) continue;
+    if (top === null || speeds[i] > top) top = speeds[i];
+  }
 
   return {
     pointsTotal: points.length,
