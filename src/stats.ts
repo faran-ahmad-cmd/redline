@@ -19,6 +19,11 @@ const MAX_GAP_MS = 10_000;     // over 10 s between points = a "data gap" (no re
 // recorder.ts uses the same number to decide when to ask Resume / Finish.
 export const SHORT_GAP_MS = 2 * 60 * 1000;
 const MAX_REJECT_STREAK = 3;   // 3 rejections in a row = the *previous* point was the bad one
+const G = 9.80665;             // 1 g in m/s²
+// Peak g compares the speed 1 s before and 1 s after each point (about 2 s apart).
+// Spreading it over 2 s smooths out GPS jitter that would fake a spike.
+const G_WINDOW_MIN_S = 1.5;
+const G_WINDOW_MAX_S = 3;
 
 export type SessionStats = {
   pointsTotal: number;
@@ -29,6 +34,9 @@ export type SessionStats = {
   gapSec: number; // total time with no readings (gaps over 10 s), bridged or not
   avgMph: number | null;
   topMph: number | null;
+  peakAccelG: number | null;  // hardest speeding up, in g (null = not enough data)
+  peakBrakeG: number | null;  // hardest slowing down, in g, as a positive number
+  accuracyM: number | null;   // typical (median) GPS accuracy of the kept points
 };
 
 // ---------- 1. Distance between two GPS points ----------
@@ -153,6 +161,28 @@ export function computeStats(points: GpsPoint[]): SessionStats {
     if (top === null || speeds[i] > top) top = speeds[i];
   }
 
+  // Peak g: for each point, (speed 1 s later - speed 1 s before) / time between them.
+  // Only uses the phone's own speed readings, and skips stretches with gaps.
+  let peakAccel: number | null = null;
+  let peakBrake: number | null = null;
+  for (let i = 1; i < clean.length - 1; i++) {
+    const before = clean[i - 1];
+    const after = clean[i + 1];
+    if (!hasMeasuredSpeed(before) || !hasMeasuredSpeed(after)) continue;
+    const seconds = (after.recorded_at - before.recorded_at) / 1000;
+    if (seconds < G_WINDOW_MIN_S || seconds > G_WINDOW_MAX_S) continue;
+    const g = (speeds[i + 1] - speeds[i - 1]) / seconds / G;
+    if (g > 0 && (peakAccel === null || g > peakAccel)) peakAccel = g;
+    if (g < 0 && (peakBrake === null || -g > peakBrake)) peakBrake = -g;
+  }
+
+  // Typical accuracy: the middle value, so one bad reading doesn't skew it.
+  const accuracies = clean
+    .map((p) => p.accuracy_m)
+    .filter((a): a is number => a != null)
+    .sort((a, b) => a - b);
+  const accuracyM = accuracies.length > 0 ? accuracies[Math.floor(accuracies.length / 2)] : null;
+
   return {
     pointsTotal: points.length,
     pointsKept: clean.length,
@@ -162,6 +192,9 @@ export function computeStats(points: GpsPoint[]): SessionStats {
     gapSec: gapMs / 1000,
     avgMph: movingSec > 0 ? (distanceM / movingSec) * MPS_TO_MPH : null,
     topMph: top === null ? null : top * MPS_TO_MPH,
+    peakAccelG: peakAccel,
+    peakBrakeG: peakBrake,
+    accuracyM,
   };
 }
 

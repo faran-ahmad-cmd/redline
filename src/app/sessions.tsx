@@ -1,17 +1,18 @@
 // src/app/sessions.tsx
-// Every recorded drive, newest first. Tap one to see its stats and raw points.
+// Every recorded drive, newest first. Tap one to see its map and stats;
+// the "Data quality" row inside opens the developer details (points kept, gaps, raw points).
 
 import { useFocusEffect } from 'expo-router';
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { RouteMap } from '../components/route-map';
 import {
+    countPoints,
     deleteSession,
     getActiveSessionId,
     getSessionPoints,
     listSessions,
     renameSession,
-    type GpsPoint,
 } from '../recorder';
 import { computeStats, formatDuration, type SessionStats } from '../stats';
 
@@ -37,23 +38,49 @@ type SessionRow = {
   name: string | null;
   startedAt: number;
   stats: SessionStats;
-  points: GpsPoint[];
 };
+
+// Stats for drives we've already worked out, so reopening the tab doesn't redo
+// every drive's math. A drive's stats only change if its number of points changes
+// (i.e. it's still recording), so the point count tells us when to recompute.
+// Lives in memory: restarting the app clears it, so a stats.ts update applies everywhere.
+const statsCache = new Map<string, { count: number; stats: SessionStats }>();
+
+function statsFor(sessionId: string): SessionStats {
+  const count = countPoints(sessionId); // quick: just counts, doesn't load points
+  const cached = statsCache.get(sessionId);
+  if (cached && cached.count === count) return cached.stats;
+  const stats = computeStats(getSessionPoints(sessionId));
+  statsCache.set(sessionId, { count, stats });
+  return stats;
+}
 
 export default function SessionsScreen() {
   const [rows, setRows] = useState<SessionRow[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [qualityOpen, setQualityOpen] = useState(false); // the "Data quality" section of the open drive
   const [activeId, setActiveId] = useState<string | null>(null); // the drive being recorded, if any
 
-  // Read every drive from the database and compute its stats.
+  // Read every drive's summary (stats come from the cache when possible).
   const reload = useCallback(() => {
-    const loaded = listSessions().map((s) => {
-      const points = getSessionPoints(s.session_id);
-      return { id: s.session_id, name: s.name, startedAt: s.started_at, stats: computeStats(points), points };
-    });
+    const loaded = listSessions().map((s) => ({
+      id: s.session_id,
+      name: s.name,
+      startedAt: s.started_at,
+      stats: statsFor(s.session_id),
+    }));
     setRows(loaded);
     setActiveId(getActiveSessionId());
   }, []);
+
+  // Only the open drive needs its full list of points (for the map and the raw table).
+  // Re-read whenever the rows reload, so a drive that's still recording stays current.
+  const openPoints = useMemo(() => (openId ? getSessionPoints(openId) : []), [openId, rows]);
+
+  function toggleCard(id: string) {
+    setOpenId(openId === id ? null : id);
+    setQualityOpen(false); // each drive opens with the developer details folded away
+  }
 
   // Reload every time this tab comes into view, so new drives show up.
   useFocusEffect(reload);
@@ -106,15 +133,17 @@ export default function SessionsScreen() {
         const isActive = row.id === activeId;
         const { stats } = row;
         const date = new Date(row.startedAt);
+        // Short on purpose ("Dec 23 · 6:08 PM") so the subtitle fits on one line.
         const dateLabel =
-          date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) +
+          date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) +
           ' · ' +
           date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+        const peakG = biggerOf(stats.peakAccelG, stats.peakBrakeG);
         return (
           <View key={row.id} style={[styles.card, open && styles.cardOpen]}>
             {/* Summary line: tap to open / close */}
             <Pressable
-              onPress={() => setOpenId(open ? null : row.id)}
+              onPress={() => toggleCard(row.id)}
               accessibilityRole="button"
               style={styles.cardHeader}
             >
@@ -129,7 +158,8 @@ export default function SessionsScreen() {
                 <Text style={styles.summary} numberOfLines={1}>
                   {isActive ? '● Recording now · ' : ''}
                   {row.name ? `${dateLabel} · ` : ''}
-                  {stats.distanceMi.toFixed(1)} mi · {formatDuration(stats.durationSec)}
+                  {stats.distanceMi.toFixed(1)} mi
+                  {row.name ? '' : ` · ${formatDuration(stats.durationSec)}`}
                 </Text>
               </View>
               <View style={styles.headerRight}>
@@ -143,7 +173,7 @@ export default function SessionsScreen() {
             {open && (
               <View style={styles.details}>
                 {/* The route on a map */}
-                <RouteMap points={row.points} />
+                <RouteMap points={openPoints} />
 
                 {/* Rename / Delete (you can't delete the drive that's still recording) */}
                 <View style={styles.actions}>
@@ -161,7 +191,7 @@ export default function SessionsScreen() {
                   )}
                 </View>
 
-                {/* Stat tiles, 3 per row */}
+                {/* The driver's stats, 3 per row */}
                 <View style={styles.grid}>
                   <Tile label="Distance" value={stats.distanceMi.toFixed(2)} unit="mi" />
                   <Tile label="Duration" value={formatDuration(stats.durationSec)} />
@@ -173,38 +203,74 @@ export default function SessionsScreen() {
                     unit="mph"
                     highlight
                   />
-                  <Tile label="Points kept" value={`${stats.pointsKept}/${stats.pointsTotal}`} />
-                  <Tile label="Data gaps" value={stats.gapSec > 0 ? formatDuration(stats.gapSec) : 'None'} />
+                  <Tile
+                    label="Peak g"
+                    value={peakG === null ? '--' : peakG.value.toFixed(2)}
+                    unit="g"
+                    note={peakG === null ? undefined : peakG.which === 'first' ? 'launch' : 'braking'}
+                  />
                 </View>
 
-                {/* Raw points table */}
-                <Text style={styles.sectionLabel}>RAW POINTS</Text>
-                <View style={styles.table}>
-                  <View style={[styles.tableRow, styles.tableHead]}>
-                    <Text style={[styles.cell, styles.headCell]}>TIME</Text>
-                    <Text style={[styles.cell, styles.headCell, styles.right]}>MPH</Text>
-                    <Text style={[styles.cell, styles.headCell, styles.right]}>± M</Text>
+                {/* Developer details: one summary line, tap to unfold */}
+                <Pressable
+                  onPress={() => setQualityOpen(!qualityOpen)}
+                  style={styles.qualityRow}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: qualityOpen }}
+                >
+                  <View style={styles.headerText}>
+                    <Text style={styles.qualityTitle}>Data quality</Text>
+                    <Text style={styles.summary} numberOfLines={1}>
+                      {stats.pointsKept}/{stats.pointsTotal} kept ·{' '}
+                      {stats.gapSec > 0 ? `${formatDuration(stats.gapSec)} gaps` : 'no gaps'}
+                      {stats.accuracyM === null ? '' : ` · ±${stats.accuracyM.toFixed(0)} m`}
+                    </Text>
                   </View>
-                  {row.points.slice(0, POINTS_SHOWN).map((p, i) => (
-                    <View key={p.recorded_at} style={[styles.tableRow, i % 2 === 1 && styles.stripe]}>
-                      <Text style={styles.cell}>
-                        {new Date(p.recorded_at).toLocaleTimeString(undefined, {
-                          hour: 'numeric',
-                          minute: '2-digit',
-                          second: '2-digit',
-                        })}
-                      </Text>
-                      <Text style={[styles.cell, styles.right, styles.speedCell]}>
-                        {p.speed_mps != null && p.speed_mps >= 0 ? (p.speed_mps * MPS_TO_MPH).toFixed(1) : '--'}
-                      </Text>
-                      <Text style={[styles.cell, styles.right]}>
-                        {p.accuracy_m === null ? '--' : p.accuracy_m.toFixed(0)}
-                      </Text>
+                  <Text style={[styles.chevron, qualityOpen && styles.chevronOpen]}>›</Text>
+                </Pressable>
+
+                {qualityOpen && (
+                  <>
+                    <View style={styles.grid}>
+                      <Tile label="Points kept" value={`${stats.pointsKept}/${stats.pointsTotal}`} />
+                      <Tile label="Data gaps" value={stats.gapSec > 0 ? formatDuration(stats.gapSec) : 'None'} />
+                      <Tile
+                        label="Accuracy"
+                        value={stats.accuracyM === null ? '--' : `±${stats.accuracyM.toFixed(0)}`}
+                        unit="m"
+                      />
                     </View>
-                  ))}
-                </View>
-                {row.points.length > POINTS_SHOWN && (
-                  <Text style={styles.more}>+ {row.points.length - POINTS_SHOWN} more points</Text>
+
+                    {/* Raw points table */}
+                    <Text style={styles.sectionLabel}>RAW POINTS</Text>
+                    <View style={styles.table}>
+                      <View style={[styles.tableRow, styles.tableHead]}>
+                        <Text style={[styles.cell, styles.headCell]}>TIME</Text>
+                        <Text style={[styles.cell, styles.headCell, styles.right]}>MPH</Text>
+                        <Text style={[styles.cell, styles.headCell, styles.right]}>± M</Text>
+                      </View>
+                      {openPoints.slice(0, POINTS_SHOWN).map((p, i) => (
+                        <View key={p.recorded_at} style={[styles.tableRow, i % 2 === 1 && styles.stripe]}>
+                          <Text style={styles.cell}>
+                            {new Date(p.recorded_at).toLocaleTimeString(undefined, {
+                              hour: 'numeric',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })}
+                          </Text>
+                          <Text style={[styles.cell, styles.right, styles.speedCell]}>
+                            {p.speed_mps != null && p.speed_mps >= 0 ? (p.speed_mps * MPS_TO_MPH).toFixed(1) : '--'}
+                          </Text>
+                          <Text style={[styles.cell, styles.right]}>
+                            {p.accuracy_m === null ? '--' : p.accuracy_m.toFixed(0)}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                    {openPoints.length > POINTS_SHOWN && (
+                      <Text style={styles.more}>+ {openPoints.length - POINTS_SHOWN} more points</Text>
+                    )}
+                  </>
                 )}
               </View>
             )}
@@ -215,15 +281,41 @@ export default function SessionsScreen() {
   );
 }
 
-// One stat tile. `highlight` turns it red (used for top speed).
-function Tile({ label, value, unit, highlight }: { label: string; value: string; unit?: string; highlight?: boolean }) {
+// Which of two numbers is bigger, and which one it was. null = neither exists.
+function biggerOf(first: number | null, second: number | null): { value: number; which: 'first' | 'second' } | null {
+  if (first === null && second === null) return null;
+  if (second === null || (first !== null && first >= second)) return { value: first as number, which: 'first' };
+  return { value: second, which: 'second' };
+}
+
+// One stat tile. `highlight` turns it red (used for top speed); `note` is a small line underneath.
+// The value always stays on one line: long numbers shrink to fit instead of wrapping.
+function Tile({
+  label,
+  value,
+  unit,
+  note,
+  highlight,
+}: {
+  label: string;
+  value: string;
+  unit?: string;
+  note?: string;
+  highlight?: boolean;
+}) {
   return (
     <View style={[styles.tile, highlight && styles.tileHighlight]}>
       <Text style={styles.tileLabel}>{label}</Text>
-      <Text style={[styles.tileValue, highlight && { color: C.red }]}>
+      <Text
+        style={[styles.tileValue, highlight && { color: C.red }]}
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.6}
+      >
         {value}
         {unit && <Text style={styles.tileUnit}> {unit}</Text>}
       </Text>
+      {note && <Text style={styles.tileNote}>{note}</Text>}
     </View>
   );
 }
@@ -284,6 +376,22 @@ const styles = StyleSheet.create({
   tileLabel: { color: C.muted, fontSize: 11 },
   tileValue: { color: C.text, fontSize: 20, fontWeight: '800', marginTop: 2, fontVariant: ['tabular-nums'] },
   tileUnit: { color: C.muted, fontSize: 12, fontWeight: '600' },
+  tileNote: { color: C.muted, fontSize: 10, marginTop: 1 },
+
+  qualityRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: C.bg,
+    borderColor: C.border,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  qualityTitle: { color: C.soft, fontSize: 13, fontWeight: '700' },
+  chevron: { color: C.muted, fontSize: 22, fontWeight: '600' },
+  chevronOpen: { transform: [{ rotate: '90deg' }] },
 
   sectionLabel: { color: C.muted, fontSize: 11, fontWeight: '700', letterSpacing: 1.2, marginTop: 6 },
   table: { backgroundColor: C.bg, borderColor: C.border, borderWidth: 1, borderRadius: 12, overflow: 'hidden' },

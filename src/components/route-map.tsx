@@ -2,11 +2,15 @@
 // Draws one drive as a red line on an Apple Map, with start and finish pins.
 
 import { AppleMaps } from 'expo-maps';
-import { StyleSheet, View } from 'react-native';
+import { Dimensions, StyleSheet, View } from 'react-native';
 import type { GpsPoint } from '../recorder';
 import { cleanPoints } from '../stats';
 
 const MAX_LINE_POINTS = 1000; // plenty for a smooth line, light enough for the map
+const MAP_HEIGHT = 220;
+// The card's map is the screen width minus the screen padding (20 + 20) and card padding (14 + 14).
+const MAP_SIDE_PADDING = 68;
+const ROUTE_PADDING = 1.3; // leave ~30% room around the route so the pins aren't on the edge
 
 // "Muted" tones the whole map down so the red route stands out.
 // expo-maps doesn't export this setting's list of options, but the value is just the text 'MUTED'.
@@ -47,10 +51,17 @@ export function RouteMap({ points }: { points: GpsPoint[] }) {
   const centerLat = (minLat + maxLat) / 2;
   const centerLng = (minLng + maxLng) / 2;
 
-  // Longitude degrees shrink toward the poles, so scale them by cos(latitude).
-  const span = Math.max(maxLat - minLat, (maxLng - minLng) * Math.cos((centerLat * Math.PI) / 180));
-  // Each zoom level halves the area shown. 360° = whole world at zoom ~0.
-  const zoom = Math.min(17, Math.max(3, Math.log2(360 / (span * 1.6 || 0.001)) - 1));
+  // Pick the zoom that fits the route in the map's actual width AND height.
+  // At zoom z the whole world (360° of longitude) is 256 × 2^z points wide, and each
+  // zoom level doubles that. On this kind of map, a degree of latitude takes up
+  // 1 / cos(latitude) times more room than a degree of longitude.
+  const widthPt = Dimensions.get('window').width - MAP_SIDE_PADDING;
+  const cosLat = Math.cos((centerLat * Math.PI) / 180);
+  const lngSpan = Math.max(maxLng - minLng, 0.0005) * ROUTE_PADDING;
+  const latSpan = Math.max(maxLat - minLat, 0.0005) * ROUTE_PADDING;
+  const zoomForWidth = Math.log2((360 * widthPt) / (256 * lngSpan));
+  const zoomForHeight = Math.log2((360 * MAP_HEIGHT * cosLat) / (256 * latSpan));
+  const zoom = Math.min(17, Math.max(3, Math.min(zoomForWidth, zoomForHeight)));
 
   return (
     <View style={styles.wrap}>
@@ -78,7 +89,7 @@ export function RouteMap({ points }: { points: GpsPoint[] }) {
 
 const styles = StyleSheet.create({
   wrap: {
-    height: 200,
+    height: MAP_HEIGHT,
     borderRadius: 14,
     overflow: 'hidden',
     borderColor: '#26262C',
